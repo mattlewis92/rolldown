@@ -1,7 +1,7 @@
 use oxc_index::IndexVec;
 use rolldown_common::{
-  ImportKind, ModuleIdx, ModuleTable, NormalModule, StmtInfo, StmtInfoMeta, SymbolRefDb, WrapKind,
-  side_effects::DeterminedSideEffects,
+  ImportKind, ModuleIdx, ModuleTable, NormalModule, StmtInfo, StmtInfoMeta, SymbolRef, SymbolRefDb,
+  WrapKind, side_effects::DeterminedSideEffects,
 };
 use rolldown_utils::BitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -479,8 +479,22 @@ impl GenerateStage<'_> {
             && !canonical.is_declared_by_const(symbol_db)
             && !canonical.is_declared_by_function(symbol_db)
             && !canonical.is_not_reassigned(symbol_db)
+            && !self.is_generated_stable_binding(canonical)
         })
     })
+  }
+
+  /// Whether the binding is one that rolldown generates and whose value a read cannot see change:
+  /// a module's namespace object, which its module builds once, or the wrapper of a wrapped module,
+  /// which only reassigns itself to remember its first call. The symbols of both carry no
+  /// `IsNotReassigned` flag, so without this every importer of a wrapped CommonJS module or of a
+  /// namespace object would count as order-sensitive. The call of a wrapper runs the wrapped
+  /// module, which `order_sensitive_modules` already leaves out for that reason.
+  fn is_generated_stable_binding(&self, symbol: SymbolRef) -> bool {
+    self.link_output.module_table[symbol.owner]
+      .as_normal()
+      .is_some_and(|owner| owner.namespace_object_ref == symbol)
+      || self.link_output.metas[symbol.owner].wrapper_ref == Some(symbol)
   }
 }
 
