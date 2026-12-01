@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use oxc_index::IndexVec;
 use rolldown_common::{ModuleIdx, ModuleTable};
 use rolldown_utils::BitSet;
@@ -108,8 +110,9 @@ pub(super) struct AtomExecutionOrders<'a> {
 /// check.
 #[derive(Default)]
 struct NodeOrderSummaries {
-  /// Per node, its modules that matter, sorted by `exec_order`.
-  by_exec_order: Vec<Vec<(u32, ModuleIdx)>>,
+  /// Per node, its modules that matter, sorted by `exec_order`. Atoms that fold one after another
+  /// often go to one end, where a deque inserts without moving the others.
+  by_exec_order: Vec<VecDeque<(u32, ModuleIdx)>>,
   /// The nodes whose body can run two modules that matter in an order that an entry does not run
   /// them in. A group move checks each moved atom against the atoms that were there, not against
   /// the other moved atoms. Elsewhere, the body runs the modules of `by_exec_order` in the order of
@@ -119,7 +122,7 @@ struct NodeOrderSummaries {
   spans: Vec<FxHashMap<usize, Span>>,
   /// Per node and entry bit, a range of indices into `EntryOrder::order_sensitive` whose modules
   /// all belong to the node.
-  owned_runs: FxHashMap<usize, FxHashMap<usize, (usize, usize)>>,
+  owned_runs: Vec<FxHashMap<usize, (usize, usize)>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -133,20 +136,14 @@ struct Span {
 
 impl Span {
   fn add_atom(&mut self, orders: &AtomExecutionOrders<'_>, entry: &EntryOrder, atom_idx: usize) {
-    let positions = |modules: &[ModuleIdx]| -> Vec<u32> {
-      modules.iter().filter_map(|module_idx| entry.position.get(module_idx).copied()).collect()
-    };
-    if let Some(&first) = positions(&orders.modules[atom_idx]).iter().min() {
-      self.first = Some(self.first.map_or(first, |current| current.min(first)));
+    for position in entry.positions(&orders.modules[atom_idx]) {
+      self.first = Some(self.first.map_or(position, |current| current.min(position)));
     }
-    let order_sensitive = positions(&orders.order_sensitive[atom_idx]);
-    if let (Some(&first), Some(&last)) =
-      (order_sensitive.iter().min(), order_sensitive.iter().max())
-    {
+    for position in entry.positions(&orders.order_sensitive[atom_idx]) {
       self.first_order_sensitive =
-        Some(self.first_order_sensitive.map_or(first, |current| current.min(first)));
+        Some(self.first_order_sensitive.map_or(position, |current| current.min(position)));
       self.last_order_sensitive =
-        Some(self.last_order_sensitive.map_or(last, |current| current.max(last)));
+        Some(self.last_order_sensitive.map_or(position, |current| current.max(position)));
     }
   }
 }
@@ -174,10 +171,21 @@ struct LateImportCheck<'c, 'a> {
   checked: &'c [usize],
   /// Per checked atom and entry, the first position of the atom's modules that matter.
   earliest: Vec<Vec<Option<u32>>>,
+  /// Per checked atom and entry, whether `modules_run_after` and `externals_run_after` check
+  /// the pair. `rest_run_after` checks some pairs another way.
+  checks_nodes: Vec<Vec<bool>>,
   loaded_before: Vec<Option<LoadedBefore>>,
   /// Externals that the node imported before the move, which add nothing.
   imported_externals: FxHashSet<ModuleIdx>,
 }
+
+/// The number of nodes that the search checks as it visits them, so that it can stop at the first
+/// late one. `LateImportCheck::rest_run_after` checks the others once the search has found them.
+const NODES_CHECKED_DURING_SEARCH: usize = 32;
+
+/// About how many modules of a tail `LateImportCheck::rest_run_after` reads in the time that it
+/// checks one node: a node reads a map per entry, a module reads two vectors.
+const NODE_CHECK_COST: usize = 4;
 
 impl<'c, 'a> LateImportCheck<'c, 'a> {
   fn new(
@@ -185,7 +193,7 @@ impl<'c, 'a> LateImportCheck<'c, 'a> {
     entries: &'c [CheckedEntry<'c>],
     checked: &'c [usize],
   ) -> Self {
-    let earliest = checked
+    let earliest: Vec<Vec<Option<u32>>> = checked
       .iter()
       .map(|&atom_idx| {
         entries
@@ -193,21 +201,113 @@ impl<'c, 'a> LateImportCheck<'c, 'a> {
           .map(|(_, entry)| {
             orders.order_sensitive[atom_idx]
               .iter()
-              .filter_map(|module_idx| entry.position.get(module_idx).copied())
+              .filter_map(|module_idx| entry.position(*module_idx))
               .min()
           })
           .collect()
       })
       .collect();
+    let checks_nodes = earliest.iter().map(|per_entry| vec![true; per_entry.len()]).collect();
     let loaded_before = checked.iter().map(|_| None).collect();
     Self {
       orders,
       entries,
       checked,
       earliest,
+      checks_nodes,
       loaded_before,
       imported_externals: FxHashSet::default(),
     }
+  }
+
+  /// The checks of `modules_run_after` and `externals_run_after` over every node of `imported`
+  /// except the first `checked`, which were checked already. Per pair, they go node by node, or,
+  /// when the entry runs few modules that matter after the atom (see `NODE_CHECK_COST`), through
+  /// those modules: each one against the node that holds it or the nodes whose atoms import it.
+  /// That walk skips the modules of `node`, the receiving node, through its owned run.
+  fn rest_run_after(
+    &mut self,
+    graph: &ReducedChunkGraph<'_>,
+    summaries: &mut NodeOrderSummaries,
+    imported: &NodeSet,
+    checked: usize,
+    node: usize,
+  ) -> bool {
+    debug_assert!(self.imported_externals.is_empty());
+    let rest = &imported.nodes[checked.min(imported.nodes.len())..];
+    if rest.is_empty() {
+      return false;
+    }
+    let orders = self.orders;
+    let is_imported = |atom_idx: &usize| imported.contains(graph.node_by_atom[*atom_idx]);
+    let mut checks_nodes = false;
+    for (checked_idx, &atom_idx) in self.checked.iter().enumerate() {
+      for ((&(entry_bit, entry), &earliest), pair_checks_nodes) in self
+        .entries
+        .iter()
+        .zip(&self.earliest[checked_idx])
+        .zip(&mut self.checks_nodes[checked_idx])
+      {
+        let Some(earliest) = earliest else {
+          continue;
+        };
+        let order_sensitive = &entry.order_sensitive;
+        let start = order_sensitive.partition_point(|&(position, _)| position <= earliest);
+        // The modules that were in the receiving node before the move are not imported, so the
+        // owned run of the node skips them.
+        let mut run = summaries.owned_run(node, entry_bit);
+        *pair_checks_nodes =
+          order_sensitive.len() - start - run.len_from(start) > rest.len() * NODE_CHECK_COST;
+        if *pair_checks_nodes {
+          checks_nodes = true;
+          continue;
+        }
+        let loaded_before = &mut self.loaded_before[checked_idx];
+        let mut index = start;
+        while let Some(&(_, module_idx)) = order_sensitive.get(index) {
+          if let Some(after) = run.skip(index) {
+            index = after;
+            continue;
+          }
+          let runs_late = match orders.module_to_atom_idx[module_idx] {
+            Some(member) if graph.node_by_atom[member] == node => {
+              if !self.checked.contains(&member) {
+                run.extend(index);
+              }
+              false
+            }
+            Some(member) => {
+              is_imported(&member)
+                && !loaded_before
+                  .get_or_insert_with(|| graph.certainly_loaded_before(orders, atom_idx))
+                  .atoms
+                  .contains(&member)
+            }
+            None => {
+              graph
+                .external_importers
+                .get(&module_idx)
+                .is_some_and(|importers| importers.iter().any(is_imported))
+                && !loaded_before
+                  .get_or_insert_with(|| graph.certainly_loaded_before(orders, atom_idx))
+                  .externals
+                  .contains(&module_idx)
+            }
+          };
+          if runs_late {
+            summaries.keep_owned_run(node, entry_bit, run);
+            return true;
+          }
+          index += 1;
+        }
+        summaries.keep_owned_run(node, entry_bit, run);
+      }
+    }
+    checks_nodes
+      && rest.iter().any(|&next| {
+        self.modules_run_after(graph, summaries, next)
+          || self.externals_run_after(graph, &graph.externals_by_node[next])
+      })
   }
 
   fn externals_run_after(
@@ -220,14 +320,16 @@ impl<'c, 'a> LateImportCheck<'c, 'a> {
     }
     let orders = self.orders;
     for (checked_idx, &atom_idx) in self.checked.iter().enumerate() {
-      for ((_, entry), &earliest) in self.entries.iter().zip(&self.earliest[checked_idx]) {
-        let Some(earliest) = earliest else {
+      for (((_, entry), &earliest), &checks_nodes) in
+        self.entries.iter().zip(&self.earliest[checked_idx]).zip(&self.checks_nodes[checked_idx])
+      {
+        let Some(earliest) = earliest.filter(|_| checks_nodes) else {
           continue;
         };
         let loaded_before = &mut self.loaded_before[checked_idx];
         if externals.keys().any(|external| {
           !self.imported_externals.contains(external)
-            && entry.position.get(external).is_some_and(|&position| position > earliest)
+            && entry.position(*external).is_some_and(|position| position > earliest)
             && !loaded_before
               .get_or_insert_with(|| graph.certainly_loaded_before(orders, atom_idx))
               .externals
@@ -249,8 +351,10 @@ impl<'c, 'a> LateImportCheck<'c, 'a> {
   ) -> bool {
     let orders = self.orders;
     for (checked_idx, &atom_idx) in self.checked.iter().enumerate() {
-      for (&(entry_bit, entry), &earliest) in self.entries.iter().zip(&self.earliest[checked_idx]) {
-        let Some(earliest) = earliest else {
+      for ((&(entry_bit, entry), &earliest), &checks_nodes) in
+        self.entries.iter().zip(&self.earliest[checked_idx]).zip(&self.checks_nodes[checked_idx])
+      {
+        let Some(earliest) = earliest.filter(|_| checks_nodes) else {
           continue;
         };
         let last = summaries.span(graph, orders, node, entry_bit, entry, &[]).last_order_sensitive;
@@ -260,7 +364,7 @@ impl<'c, 'a> LateImportCheck<'c, 'a> {
         let loaded_before = &mut self.loaded_before[checked_idx];
         for &member in &graph.atoms_by_node[node] {
           if orders.order_sensitive[member].iter().any(|module_idx| {
-            entry.position.get(module_idx).is_some_and(|&position| position > earliest)
+            entry.position(*module_idx).is_some_and(|position| position > earliest)
           }) && !loaded_before
             .get_or_insert_with(|| graph.certainly_loaded_before(orders, atom_idx))
             .atoms
@@ -299,8 +403,26 @@ impl NodeOrderSummaries {
     })
   }
 
-  fn order_sensitive_of(&self, node: usize) -> &[(u32, ModuleIdx)] {
-    self.by_exec_order.get(node).map_or(&[], Vec::as_slice)
+  /// The range of `owned_runs` for the node and entry, to skip and extend while walking the
+  /// entry's modules that matter. `keep_owned_run` stores it.
+  fn owned_run(&mut self, node: usize, entry_bit: usize) -> OwnedRun {
+    if self.owned_runs.len() <= node {
+      self.owned_runs.resize_with(node + 1, FxHashMap::default);
+    }
+    let known = self.owned_runs[node].get(&entry_bit).copied();
+    OwnedRun { known, run: known }
+  }
+
+  fn keep_owned_run(&mut self, node: usize, entry_bit: usize, run: OwnedRun) {
+    if run.run != run.known
+      && let Some(range) = run.run
+    {
+      self.owned_runs[node].insert(entry_bit, range);
+    }
+  }
+
+  fn order_sensitive_of(&self, node: usize) -> Option<&VecDeque<(u32, ModuleIdx)>> {
+    self.by_exec_order.get(node)
   }
 
   /// Records the move of `moved` from `from_nodes` into `node` after the check accepted it.
@@ -322,7 +444,7 @@ impl NodeOrderSummaries {
       self.by_exec_order[from].retain(|module| !modules.contains(module));
     }
     if self.by_exec_order.len() <= node {
-      self.by_exec_order.resize_with(node + 1, Vec::new);
+      self.by_exec_order.resize_with(node + 1, VecDeque::new);
     }
     let added: Vec<(u32, ModuleIdx)> =
       moved.iter().flat_map(|&atom_idx| exec_ordered(atom_idx)).collect();
@@ -335,9 +457,7 @@ impl NodeOrderSummaries {
       && entries.iter().any(|(_, entry)| {
         let mut positions: Vec<(u32, u32)> = added
           .iter()
-          .filter_map(|&(exec_order, module_idx)| {
-            Some((exec_order, *entry.position.get(&module_idx)?))
-          })
+          .filter_map(|&(exec_order, module_idx)| Some((exec_order, entry.position(module_idx)?)))
           .collect();
         positions.sort_unstable();
         positions.windows(2).any(|pair| pair[0].1 > pair[1].1)
@@ -346,16 +466,21 @@ impl NodeOrderSummaries {
       self.unordered.insert(node);
     }
     if let Some(spans) = self.spans.get_mut(node).filter(|spans| !spans.is_empty()) {
-      let entry_bits: FxHashSet<usize> = entries.iter().map(|&(entry_bit, _)| entry_bit).collect();
+      let mut updated = 0;
       for &(entry_bit, entry) in entries {
         if let Some(span) = spans.get_mut(&entry_bit) {
           for &atom_idx in moved {
             span.add_atom(orders, entry, atom_idx);
           }
+          updated += 1;
         }
       }
       // Spans of entries that the check skipped do not hold the moved atoms.
-      spans.retain(|entry_bit, _| entry_bits.contains(entry_bit));
+      if updated < spans.len() {
+        let entry_bits: FxHashSet<usize> =
+          entries.iter().map(|&(entry_bit, _)| entry_bit).collect();
+        spans.retain(|entry_bit, _| entry_bits.contains(entry_bit));
+      }
     }
   }
 
@@ -366,11 +491,50 @@ impl NodeOrderSummaries {
       if let Some(spans) = self.spans.get_mut(*from) {
         spans.clear();
       }
-      if accepted {
-        self.owned_runs.remove(from);
+      if accepted && let Some(runs) = self.owned_runs.get_mut(*from) {
+        runs.clear();
       }
     }
   }
+}
+
+/// A range of indices into `EntryOrder::order_sensitive` whose modules all belong to a node and
+/// were there before the move being checked (see `NodeOrderSummaries::owned_runs`).
+#[derive(Clone, Copy)]
+struct OwnedRun {
+  known: Option<(usize, usize)>,
+  run: Option<(usize, usize)>,
+}
+
+impl OwnedRun {
+  /// The index after the run if the run holds `index`.
+  fn skip(&self, index: usize) -> Option<usize> {
+    self.run.filter(|(first, last)| (first..=last).contains(&&index)).map(|(_, last)| last + 1)
+  }
+
+  /// Records that the module at `index` belongs to the node and was there before the move. The run
+  /// grows when the index is next to it. Otherwise a run of one module gives way to the new one.
+  fn extend(&mut self, index: usize) {
+    self.run = Some(match self.run {
+      Some((first, last)) if index == last + 1 => (first, index),
+      Some((first, last)) if index + 1 == first => (index, last),
+      Some(run) if run.1 - run.0 > 0 => run,
+      _ => (index, index),
+    });
+  }
+
+  /// The number of indices from `start` on that the run holds.
+  fn len_from(&self, start: usize) -> usize {
+    self.run.map_or(0, |(first, last)| (last + 1).saturating_sub(first.max(start)))
+  }
+}
+
+/// The atoms that a move puts into a node. See `ReducedChunkGraph::breaks_execution_order`.
+#[derive(Clone, Copy)]
+struct MoveTarget<'m> {
+  moved: &'m [usize],
+  node: usize,
+  rejects_cycle: bool,
 }
 
 /// The nodes that a move touches, seen from one entry that runs the receiving node.
@@ -456,7 +620,7 @@ impl<'a> ReducedChunkGraph<'a> {
         *self.externals_by_node[self.node_by_atom[atom_idx]].entry(external).or_default() += 1;
       }
     }
-    self.summaries.by_exec_order = vec![vec![]; self.atoms_by_node.len()];
+    self.summaries.by_exec_order = vec![VecDeque::new(); self.atoms_by_node.len()];
     for (atom_idx, order_sensitive) in execution_order.order_sensitive.iter().enumerate() {
       let body = &mut self.summaries.by_exec_order[self.node_by_atom[atom_idx]];
       body.extend(
@@ -464,7 +628,7 @@ impl<'a> ReducedChunkGraph<'a> {
           .iter()
           .map(|&module_idx| (execution_order.module_table[module_idx].exec_order(), module_idx)),
       );
-      body.sort_unstable();
+      body.make_contiguous().sort_unstable();
     }
     self.execution_order = Some(execution_order);
     self.entry_orders = Some(entry_orders);
@@ -503,8 +667,14 @@ impl<'a> ReducedChunkGraph<'a> {
     // While the graph has a cycle, the moves can remove every old cycle. They can also close new
     // cycles through `to`. So only a full check is exact. A rejected move leaves
     // `cyclic_component` correct.
-    let acyclic = if self.is_acyclic { !self.reaches_itself(to) } else { !self.has_cycle() };
-    let accepted = acyclic && !self.breaks_execution_order(atom_idxs, &from_nodes, to);
+    let accepted = if self.execution_order.is_none() {
+      if self.is_acyclic { !self.reaches_itself(to) } else { !self.has_cycle() }
+    } else if self.is_acyclic {
+      // The search of the order check also finds the cycle.
+      !self.breaks_execution_order(atom_idxs, &from_nodes, to, true)
+    } else {
+      !self.has_cycle() && !self.breaks_execution_order(atom_idxs, &from_nodes, to, false)
+    };
     if accepted {
       self.is_acyclic = true;
     } else {
@@ -519,7 +689,16 @@ impl<'a> ReducedChunkGraph<'a> {
   /// whose position matters. Each entry that runs `node` is checked with its own order (see
   /// `EntryOrders`). A chunk runs every chunk and external it imports before its body, its body runs
   /// its modules in `exec_order`, and an importer runs it where it first needs one of its modules.
-  fn breaks_execution_order(&mut self, moved: &[usize], from_nodes: &[usize], node: usize) -> bool {
+  ///
+  /// With `rejects_cycle`, the move is also rejected when a path leads from `node` back to itself:
+  /// the search for the nodes that `node` imports is the one of `reaches_itself`.
+  fn breaks_execution_order(
+    &mut self,
+    moved: &[usize],
+    from_nodes: &[usize],
+    node: usize,
+    rejects_cycle: bool,
+  ) -> bool {
     let (Some(mut entry_orders), Some(orders)) =
       (self.entry_orders.take(), self.execution_order.as_ref())
     else {
@@ -531,14 +710,21 @@ impl<'a> ReducedChunkGraph<'a> {
       self.bits_by_node[node].index_of_one().map(|bit| bit as usize).collect();
     // An entry that runs two modules of one atom against their `exec_order` runs out of order with
     // or without the move, since an atom stays in one chunk. Its order only counts when the move
-    // can keep it.
+    // can keep it. One entry of each class decides for the others (see `EntryOrder::class`).
+    let mut classes = FxHashSet::default();
     let entries: Vec<CheckedEntry<'_>> = entry_bits
       .iter()
       .copied()
       .zip(entry_orders.walk(&entry_bits))
-      .filter(|(_, entry)| !entry.runs_an_atom_out_of_order)
+      .filter(|(_, entry)| !entry.runs_an_atom_out_of_order && classes.insert(entry.class))
       .collect();
-    let breaks = self.breaks_order(&mut summaries, &mut imported, orders, &entries, moved, node);
+    let breaks = self.breaks_order(
+      &mut summaries,
+      &mut imported,
+      orders,
+      &entries,
+      MoveTarget { moved, node, rejects_cycle },
+    );
     if !breaks {
       summaries.commit(orders, &entries, moved, from_nodes, node);
     }
@@ -556,29 +742,50 @@ impl<'a> ReducedChunkGraph<'a> {
     imported: &mut NodeSet,
     orders: &AtomExecutionOrders<'_>,
     entries: &[CheckedEntry<'_>],
-    moved: &[usize],
-    node: usize,
+    target: MoveTarget<'_>,
   ) -> bool {
-    if entries.is_empty() {
-      return false;
-    }
-    let mut late = LateImportCheck::new(orders, entries, moved);
+    let MoveTarget { moved, node, rejects_cycle } = target;
+    let mut late = (!entries.is_empty()).then(|| LateImportCheck::new(orders, entries, moved));
     // The externals that the node imports run before its body too.
-    if late.externals_run_after(self, &self.externals_by_node[node]) {
+    if let Some(late) = &mut late
+      && late.externals_run_after(self, &self.externals_by_node[node])
+    {
       return true;
     }
+    if late.is_none() && !rejects_cycle {
+      return false;
+    }
     imported.clear(self.atoms_by_node.len());
-    let mut stack: Vec<usize> = self.edges.dependencies[node].keys().copied().collect();
-    while let Some(next) = stack.pop() {
-      if next == node || !imported.insert(next) {
-        continue;
+    // The search goes from one direct dependency at a time, so that a search that stops early does
+    // not first copy every dependency of the node.
+    let mut stack = vec![];
+    for &first in self.edges.dependencies[node].keys() {
+      stack.push(first);
+      while let Some(next) = stack.pop() {
+        if next == node {
+          if rejects_cycle {
+            return true;
+          }
+          continue;
+        }
+        if !imported.insert(next) {
+          continue;
+        }
+        if imported.nodes.len() <= NODES_CHECKED_DURING_SEARCH
+          && let Some(late) = &mut late
+          && (late.modules_run_after(self, summaries, next)
+            || late.externals_run_after(self, &self.externals_by_node[next]))
+        {
+          return true;
+        }
+        stack.extend(self.edges.dependencies[next].keys().copied());
       }
-      if late.modules_run_after(self, summaries, next)
-        || late.externals_run_after(self, &self.externals_by_node[next])
-      {
-        return true;
-      }
-      stack.extend(self.edges.dependencies[next].keys().copied());
+    }
+    let Some(mut late) = late else {
+      return false;
+    };
+    if late.rest_run_after(self, summaries, imported, NODES_CHECKED_DURING_SEARCH, node) {
+      return true;
     }
     if self.staying_run_after_added_imports(summaries, orders, entries, moved, node, imported) {
       return true;
@@ -654,9 +861,8 @@ impl<'a> ReducedChunkGraph<'a> {
       .collect();
     let runs_after_first_staying = |external: &ModuleIdx| {
       entries.iter().zip(&first_staying).any(|((_, entry), first)| {
-        first.is_some_and(|first| {
-          entry.position.get(external).is_some_and(|&position| position > first)
-        })
+        first
+          .is_some_and(|first| entry.position(*external).is_some_and(|position| position > first))
       })
     };
     let externals_can_run_late = |externals: &FxHashMap<ModuleIdx, u32>| {
@@ -761,8 +967,10 @@ impl<'a> ReducedChunkGraph<'a> {
     orders: &AtomExecutionOrders<'_>,
     view: &MoveInEntry<'_>,
   ) -> bool {
-    let body = summaries.order_sensitive_of(view.node);
-    let position = |module_idx: &ModuleIdx| view.entry.position.get(module_idx).copied();
+    let Some(body) = summaries.order_sensitive_of(view.node) else {
+      return false;
+    };
+    let position = |module_idx: &ModuleIdx| view.entry.position(*module_idx);
     view.moved.iter().flat_map(|&atom_idx| &orders.order_sensitive[atom_idx]).any(|module_idx| {
       let Some(moved_position) = position(module_idx) else {
         return false;
@@ -770,13 +978,13 @@ impl<'a> ReducedChunkGraph<'a> {
       let index = body.partition_point(|&(exec_order, _)| {
         exec_order < orders.module_table[*module_idx].exec_order()
       });
-      body[..index]
-        .iter()
+      body
+        .range(..index)
         .rev()
         .find_map(|(_, before)| position(before))
         .is_some_and(|before| before > moved_position)
-        || body[index..]
-          .iter()
+        || body
+          .range(index..)
           .find_map(|(_, after)| position(after))
           .is_some_and(|after| after < moved_position)
     })
@@ -795,8 +1003,8 @@ impl<'a> ReducedChunkGraph<'a> {
         .iter()
         .flat_map(|&atom_idx| &orders.order_sensitive[atom_idx])
         .filter_map(|module_idx| {
-          let position = view.entry.position.get(module_idx)?;
-          Some((orders.module_table[*module_idx].exec_order(), *position))
+          let position = view.entry.position(*module_idx)?;
+          Some((orders.module_table[*module_idx].exec_order(), position))
         })
         .collect()
     };
@@ -857,36 +1065,26 @@ impl<'a> ReducedChunkGraph<'a> {
         .is_some_and(|(atom_idx, node)| node == view.node && !view.moved.contains(&atom_idx))
     };
     let order_sensitive = &view.entry.order_sensitive;
-    let runs = summaries.owned_runs.entry(view.node).or_default();
-    let mut run = runs.get(&view.entry_bit).copied();
+    let mut run = summaries.owned_run(view.node, view.entry_bit);
     let mut index = order_sensitive.partition_point(|&(position, _)| position <= from);
     let mut crosses = false;
     while let Some(&(position, module_idx)) = order_sensitive.get(index) {
       if position >= until {
         break;
       }
-      if let Some((first, last)) = run
-        && (first..=last).contains(&index)
-      {
-        index = last + 1;
+      if let Some(after) = run.skip(index) {
+        index = after;
         continue;
       }
       if stays_in_node(module_idx) {
-        run = Some(match run {
-          Some((first, last)) if index == last + 1 => (first, index),
-          Some((first, last)) if index + 1 == first => (index, last),
-          Some(run) if run.1 - run.0 > 0 => run,
-          _ => (index, index),
-        });
+        run.extend(index);
       } else if !runs_before_node(module_idx) {
         crosses = true;
         break;
       }
       index += 1;
     }
-    if let Some(run) = run {
-      runs.insert(view.entry_bit, run);
-    }
+    summaries.keep_owned_run(view.node, view.entry_bit, run);
     crosses
   }
 

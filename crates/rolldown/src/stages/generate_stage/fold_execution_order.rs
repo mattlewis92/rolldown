@@ -21,13 +21,30 @@ pub(super) struct EntryOrders<'a> {
   entry_module_by_bit: &'a [ModuleIdx],
   order_sensitive: &'a IndexVec<ModuleIdx, bool>,
   module_to_atom_idx: &'a IndexVec<ModuleIdx, Option<usize>>,
+  atom_modules: &'a [Vec<ModuleIdx>],
   already_loaded_atoms_by_entry: &'a [BitSet],
   by_entry_bit: FxHashMap<usize, EntryOrder>,
+  /// Computed when a walk first needs it.
+  common_ran_before: Option<CommonRanBefore>,
+  /// The modules that walks have entered, kept between walks to save the allocation.
+  entered: ModuleMarks,
+  /// See `EntryOrder::class`. Keyed by the modules that the walk runs before the entry module.
+  class_by_walk: FxHashMap<Vec<ModuleIdx>, usize>,
+  class_count: usize,
+  /// Whether a module imports the module statically. Computed when a walk first needs it.
+  statically_imported: Option<IndexVec<ModuleIdx, bool>>,
+}
+
+/// The atoms loaded already for every dynamic entry that has modules that ran before it, such as
+/// the atoms of the only static entry, with what their modules import outside them (see
+/// `reached_outside_atoms`). The walk of each such entry then searches only from its other atoms.
+struct CommonRanBefore {
+  atoms: BitSet,
+  reached: FxHashSet<ModuleIdx>,
 }
 
 pub(super) struct EntryOrder {
-  /// The position of each module that the entry loads statically.
-  pub(super) position: FxHashMap<ModuleIdx, u32>,
+  positions: Positions,
   /// The modules whose position matters (see `GenerateStage::order_sensitive_modules`), with
   /// their positions, sorted by position.
   pub(super) order_sensitive: Vec<(u32, ModuleIdx)>,
@@ -35,6 +52,43 @@ pub(super) struct EntryOrder {
   /// atom stays in one chunk, which runs them in `exec_order`, so no move can keep the order of
   /// such an entry.
   pub(super) runs_an_atom_out_of_order: bool,
+  /// Entries of one class decide every check alike, so a check needs only one of them. They run
+  /// the same modules at the same positions, except their own entry modules, which no module
+  /// imports and whose position does not matter. A check reads the position of a module that does
+  /// not matter only through `Span::first` of the receiving node, and only when that node has more
+  /// than one bit. No module imports such an entry module, so it stays in an atom that only its own
+  /// entry loads, and no check reads its position.
+  pub(super) class: usize,
+}
+
+/// The position of each module that an entry loads statically. An entry that loads a large part of
+/// the modules keeps the positions in a vector indexed by module, which reads faster than a map.
+enum Positions {
+  Dense(IndexVec<ModuleIdx, u32>),
+  Sparse(FxHashMap<ModuleIdx, u32>),
+}
+
+/// Marks a module without a position in `Positions::Dense`.
+const NO_POSITION: u32 = u32::MAX;
+
+impl EntryOrder {
+  /// The position of the module if the entry loads it statically.
+  pub(super) fn position(&self, module_idx: ModuleIdx) -> Option<u32> {
+    match &self.positions {
+      Positions::Dense(positions) => {
+        Some(positions[module_idx]).filter(|&position| position != NO_POSITION)
+      }
+      Positions::Sparse(positions) => positions.get(&module_idx).copied(),
+    }
+  }
+
+  /// The positions of those of `modules` that the entry loads statically.
+  pub(super) fn positions<'m>(
+    &'m self,
+    modules: &'m [ModuleIdx],
+  ) -> impl Iterator<Item = u32> + 'm {
+    modules.iter().filter_map(|&module_idx| self.position(module_idx))
+  }
 }
 
 impl<'a> EntryOrders<'a> {
@@ -43,6 +97,7 @@ impl<'a> EntryOrders<'a> {
     entry_module_by_bit: &'a [ModuleIdx],
     order_sensitive: &'a IndexVec<ModuleIdx, bool>,
     module_to_atom_idx: &'a IndexVec<ModuleIdx, Option<usize>>,
+    atom_modules: &'a [Vec<ModuleIdx>],
     already_loaded_atoms_by_entry: &'a [BitSet],
   ) -> Self {
     Self {
@@ -50,56 +105,143 @@ impl<'a> EntryOrders<'a> {
       entry_module_by_bit,
       order_sensitive,
       module_to_atom_idx,
+      atom_modules,
       already_loaded_atoms_by_entry,
       by_entry_bit: FxHashMap::default(),
+      common_ran_before: None,
+      entered: ModuleMarks::default(),
+      class_by_walk: FxHashMap::default(),
+      class_count: 0,
+      statically_imported: None,
     }
+  }
+
+  /// See `EntryOrder::class`. `exited` holds the modules of the walk in the order they run, so the
+  /// entry module comes last.
+  fn class_of(&mut self, entry_module: ModuleIdx, exited: &[ModuleIdx]) -> usize {
+    let module_table = self.module_table;
+    let statically_imported = self.statically_imported.get_or_insert_with(|| {
+      let mut imported = IndexVec::from_vec(vec![false; module_table.modules.len()]);
+      for module in &module_table.modules {
+        for record in module.import_records().iter().filter(|record| record.kind.is_static()) {
+          if let Some(module_idx) = record.resolved_module {
+            imported[module_idx] = true;
+          }
+        }
+      }
+      imported
+    });
+    let shares_class = !self.order_sensitive[entry_module] && !statically_imported[entry_module];
+    let before_entry = shares_class.then(|| &exited[..exited.len() - 1]);
+    if let Some(&class) = before_entry.and_then(|before_entry| self.class_by_walk.get(before_entry))
+    {
+      return class;
+    }
+    let class = self.class_count;
+    self.class_count += 1;
+    if let Some(before_entry) = before_entry {
+      self.class_by_walk.insert(before_entry.to_vec(), class);
+    }
+    class
+  }
+
+  /// See `CommonRanBefore`. The entries whose atom is loaded already have nothing that ran before
+  /// them, so they do not count.
+  fn common_ran_before(&self) -> CommonRanBefore {
+    let mut atoms: Option<BitSet> = None;
+    for (loaded_atoms, &entry_module) in
+      self.already_loaded_atoms_by_entry.iter().zip(self.entry_module_by_bit)
+    {
+      if loaded_atoms.is_empty() || is_in_atoms(self.module_to_atom_idx, loaded_atoms, entry_module)
+      {
+        continue;
+      }
+      match &mut atoms {
+        Some(atoms) => atoms.intersect(loaded_atoms),
+        None => atoms = Some(loaded_atoms.clone()),
+      }
+    }
+    let atoms = atoms.unwrap_or_else(|| BitSet::new(0));
+    let reached = reached_outside_atoms(
+      self.module_table,
+      self.module_to_atom_idx,
+      self.atom_modules,
+      &atoms,
+      &atoms,
+      None,
+    );
+    CommonRanBefore { atoms, reached }
   }
 
   /// The orders of the entries of `entry_bits`, in that order.
   pub(super) fn walk(&mut self, entry_bits: &[usize]) -> Vec<&EntryOrder> {
-    let Self {
-      module_table,
-      entry_module_by_bit,
-      order_sensitive,
-      module_to_atom_idx,
-      already_loaded_atoms_by_entry,
-      by_entry_bit,
-    } = self;
     for &entry_bit in entry_bits {
-      by_entry_bit.entry(entry_bit).or_insert_with(|| {
-        walk_entry(
+      if self.by_entry_bit.contains_key(&entry_bit) {
+        continue;
+      }
+      let entry_module = self.entry_module_by_bit[entry_bit];
+      let loaded_atoms = &self.already_loaded_atoms_by_entry[entry_bit];
+      let module_table = self.module_table;
+      let module_to_atom_idx = self.module_to_atom_idx;
+      let order_sensitive = self.order_sensitive;
+      // A dynamic entry without importers counts every atom as loaded already, its own one too, so
+      // nothing ran before it and its walk keeps them all.
+      let has_ran_before =
+        !loaded_atoms.is_empty() && !is_in_atoms(module_to_atom_idx, loaded_atoms, entry_module);
+      if has_ran_before && self.common_ran_before.is_none() {
+        self.common_ran_before = Some(self.common_ran_before());
+      }
+      let ran_before = self.common_ran_before.as_ref().filter(|_| has_ran_before).map(|common| {
+        let mut own_atoms = loaded_atoms.clone();
+        own_atoms.subtract(&common.atoms);
+        let reached = reached_outside_atoms(
           module_table,
-          entry_module_by_bit[entry_bit],
-          order_sensitive,
           module_to_atom_idx,
-          &already_loaded_atoms_by_entry[entry_bit],
-        )
+          self.atom_modules,
+          &own_atoms,
+          loaded_atoms,
+          Some(&common.reached),
+        );
+        RanBefore { atoms: loaded_atoms, common_reached: &common.reached, reached }
       });
+      self.entered.clear(module_table.modules.len());
+      let exited = walk_entry(
+        module_table,
+        entry_module,
+        module_to_atom_idx,
+        ran_before.as_ref(),
+        &mut self.entered,
+      );
+      drop(ran_before);
+      let class = self.class_of(entry_module, &exited);
+      let order = entry_order(module_table, order_sensitive, module_to_atom_idx, &exited, class);
+      self.by_entry_bit.insert(entry_bit, order);
     }
-    entry_bits.iter().map(|entry_bit| &by_entry_bit[entry_bit]).collect()
+    entry_bits.iter().map(|entry_bit| &self.by_entry_bit[entry_bit]).collect()
   }
 }
 
+/// The modules that the entry loads statically, in the order that it runs them.
 fn walk_entry(
   module_table: &ModuleTable,
   entry_module: ModuleIdx,
-  order_sensitive: &IndexVec<ModuleIdx, bool>,
   module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
-  already_loaded_atoms: &BitSet,
-) -> EntryOrder {
+  ran_before: Option<&RanBefore<'_>>,
+  entered: &mut ModuleMarks,
+) -> Vec<ModuleIdx> {
   enum Step {
     Enter(ModuleIdx),
     Exit(ModuleIdx),
   }
-  let mut position = FxHashMap::default();
-  let mut entered =
-    already_loaded_modules(module_table, entry_module, module_to_atom_idx, already_loaded_atoms);
+  let ran_before = |module_idx: ModuleIdx| {
+    ran_before.is_some_and(|ran_before| ran_before.contains(module_to_atom_idx, module_idx))
+  };
+  let mut exited = vec![];
   let mut stack = vec![Step::Enter(entry_module)];
-  let mut next_position = 0;
   while let Some(step) = stack.pop() {
     match step {
       Step::Enter(module_idx) => {
-        if entered.insert(module_idx) {
+        if !ran_before(module_idx) && entered.insert(module_idx) {
           stack.push(Step::Exit(module_idx));
           stack.extend(
             module_table[module_idx]
@@ -112,18 +254,36 @@ fn walk_entry(
           );
         }
       }
-      Step::Exit(module_idx) => {
-        position.insert(module_idx, next_position);
-        next_position += 1;
-      }
+      Step::Exit(module_idx) => exited.push(module_idx),
     }
   }
-  let mut order_sensitive: Vec<(u32, ModuleIdx)> = position
-    .iter()
-    .filter(|&(&module_idx, _)| order_sensitive[module_idx])
-    .map(|(&module_idx, &position)| (position, module_idx))
-    .collect();
-  order_sensitive.sort_unstable();
+  exited
+}
+
+fn entry_order(
+  module_table: &ModuleTable,
+  order_sensitive: &IndexVec<ModuleIdx, bool>,
+  module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
+  exited: &[ModuleIdx],
+  class: usize,
+) -> EntryOrder {
+  let positioned = || {
+    exited.iter().enumerate().map(|(position, &module_idx)| {
+      (u32::try_from(position).expect("Too many modules, u32 overflowed."), module_idx)
+    })
+  };
+  let module_count = module_table.modules.len();
+  let positions = if exited.len() * DENSE_SHARE >= module_count {
+    let mut positions = IndexVec::from_vec(vec![NO_POSITION; module_count]);
+    for (position, module_idx) in positioned() {
+      positions[module_idx] = position;
+    }
+    Positions::Dense(positions)
+  } else {
+    Positions::Sparse(positioned().map(|(position, module_idx)| (module_idx, position)).collect())
+  };
+  let order_sensitive: Vec<(u32, ModuleIdx)> =
+    positioned().filter(|&(_, module_idx)| order_sensitive[module_idx]).collect();
   let mut last_exec_order_by_atom = FxHashMap::default();
   let runs_an_atom_out_of_order = order_sensitive.iter().any(|&(_, module_idx)| {
     let Some(atom_idx) = module_to_atom_idx[module_idx] else {
@@ -132,41 +292,111 @@ fn walk_entry(
     let exec_order = module_table[module_idx].exec_order();
     last_exec_order_by_atom.insert(atom_idx, exec_order).is_some_and(|last| last > exec_order)
   });
-  EntryOrder { position, order_sensitive, runs_an_atom_out_of_order }
+  EntryOrder { positions, order_sensitive, runs_an_atom_out_of_order, class }
 }
 
-/// The modules of `already_loaded_atoms` and the externals that they import statically. A dynamic
-/// entry without importers counts every atom as loaded already, its own one too, so its walk keeps
-/// them all.
-fn already_loaded_modules(
-  module_table: &ModuleTable,
-  entry_module: ModuleIdx,
-  module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
-  already_loaded_atoms: &BitSet,
-) -> FxHashSet<ModuleIdx> {
-  let is_already_loaded = |module_idx: ModuleIdx| {
-    module_to_atom_idx[module_idx].is_some_and(|atom_idx| {
-      already_loaded_atoms.has_bit(atom_idx.try_into().expect("Too many atoms, u32 overflowed."))
-    })
-  };
-  let mut loaded = FxHashSet::default();
-  if is_already_loaded(entry_module) {
-    return loaded;
+/// A set of modules that `clear` empties without touching each module: a module is in the set when
+/// its mark is the current one.
+#[derive(Default)]
+struct ModuleMarks {
+  marks: IndexVec<ModuleIdx, u32>,
+  mark: u32,
+}
+
+impl ModuleMarks {
+  fn clear(&mut self, module_count: usize) {
+    if self.marks.len() < module_count {
+      self.marks = IndexVec::from_vec(vec![0; module_count]);
+      self.mark = 0;
+    }
+    if self.mark == u32::MAX {
+      self.marks.iter_mut().for_each(|mark| *mark = 0);
+      self.mark = 0;
+    }
+    self.mark += 1;
   }
-  let mut stack: Vec<ModuleIdx> =
-    module_to_atom_idx.indices().filter(|&module_idx| is_already_loaded(module_idx)).collect();
+
+  fn insert(&mut self, module_idx: ModuleIdx) -> bool {
+    let inserted = self.marks[module_idx] != self.mark;
+    self.marks[module_idx] = self.mark;
+    inserted
+  }
+}
+
+/// An entry that loads at least one module in `DENSE_SHARE` keeps its positions in a vector.
+const DENSE_SHARE: usize = 8;
+
+/// The modules that ran before a dynamic entry: those of the atoms that every importer has loaded
+/// already, and the modules and externals that they import statically, directly or not.
+struct RanBefore<'r> {
+  atoms: &'r BitSet,
+  /// What the modules of `atoms` import outside them (see `reached_outside_atoms`), in two parts:
+  /// what the atoms of `CommonRanBefore` import, and the rest.
+  common_reached: &'r FxHashSet<ModuleIdx>,
+  reached: FxHashSet<ModuleIdx>,
+}
+
+impl RanBefore<'_> {
+  fn contains(
+    &self,
+    module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
+    module_idx: ModuleIdx,
+  ) -> bool {
+    is_in_atoms(module_to_atom_idx, self.atoms, module_idx)
+      || self.common_reached.contains(&module_idx)
+      || self.reached.contains(&module_idx)
+  }
+}
+
+fn is_in_atoms(
+  module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
+  atoms: &BitSet,
+  module_idx: ModuleIdx,
+) -> bool {
+  module_to_atom_idx[module_idx].is_some_and(|atom_idx| {
+    atoms.has_bit(atom_idx.try_into().expect("Too many atoms, u32 overflowed."))
+  })
+}
+
+/// The modules outside `atoms` that the modules of `atoms` import statically, directly or not, such
+/// as externals, except those in `known`. The search starts from the atoms of `from_atoms`. What the
+/// other atoms of `atoms` import outside them is in `known`, so the search stops at the modules of
+/// `atoms` and of `known`.
+fn reached_outside_atoms(
+  module_table: &ModuleTable,
+  module_to_atom_idx: &IndexVec<ModuleIdx, Option<usize>>,
+  atom_modules: &[Vec<ModuleIdx>],
+  from_atoms: &BitSet,
+  atoms: &BitSet,
+  known: Option<&FxHashSet<ModuleIdx>>,
+) -> FxHashSet<ModuleIdx> {
+  let mut reached = FxHashSet::default();
+  let mut stack: Vec<ModuleIdx> = from_atoms
+    .index_of_one()
+    .flat_map(|atom_idx| {
+      let atom_idx = atom_idx as usize;
+      atom_modules[atom_idx]
+        .iter()
+        .copied()
+        .filter(move |&module_idx| module_to_atom_idx[module_idx] == Some(atom_idx))
+    })
+    .collect();
   while let Some(module_idx) = stack.pop() {
-    if loaded.insert(module_idx) {
-      stack.extend(
-        module_table[module_idx]
-          .import_records()
-          .iter()
-          .filter(|record| record.kind.is_static())
-          .filter_map(|record| record.resolved_module),
-      );
+    for dependency in module_table[module_idx]
+      .import_records()
+      .iter()
+      .filter(|record| record.kind.is_static())
+      .filter_map(|record| record.resolved_module)
+    {
+      if !is_in_atoms(module_to_atom_idx, atoms, dependency)
+        && known.is_none_or(|known| !known.contains(&dependency))
+        && reached.insert(dependency)
+      {
+        stack.push(dependency);
+      }
     }
   }
-  loaded
+  reached
 }
 
 /// The externals whose position matters that `modules` import statically. An external import is
