@@ -1,7 +1,7 @@
 use oxc_index::IndexVec;
 use rolldown_common::{
-  ImportKind, ModuleIdx, ModuleTable, NormalModule, StmtInfo, StmtInfoMeta, SymbolRef, SymbolRefDb,
-  WrapKind, side_effects::DeterminedSideEffects,
+  ImportKind, ModuleIdx, ModuleTable, NormalModule, StmtEvalFlags, StmtInfo, StmtInfoMeta,
+  SymbolRefDb, WrapKind, side_effects::DeterminedSideEffects,
 };
 use rolldown_utils::BitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -423,27 +423,51 @@ impl GenerateStage<'_> {
   /// Whether the position of each module matters. A module matters when it has a side effect of
   /// its own, or when it reads, as its module evaluates, a binding of another module that can
   /// change: another module's side effect can change it, so the read must stay on its side of that
-  /// side effect. An external matters when it has side effects. A wrapped module runs when an
-  /// importer calls its wrapper, not when its chunk loads, and the runtime module only sets up
-  /// rolldown's helpers, so neither matters.
+  /// side effect. An external matters when it has side effects. A wrapped module runs where an
+  /// importer first calls its wrapper, not when its chunk loads, so its own position does not
+  /// matter. A module that calls the wrapper of a module that would matter runs that module at its
+  /// own position, so it matters in its place. The runtime module only sets up rolldown's helpers,
+  /// so it does not matter.
   pub(super) fn order_sensitive_modules(&self) -> IndexVec<ModuleIdx, bool> {
-    self
-      .link_output
-      .module_table
-      .modules
-      .iter()
-      .map(|module| {
-        let module_idx = module.idx();
-        if let Some(normal_module) = module.as_normal() {
-          module_idx != self.link_output.runtime.id()
-            && self.link_output.metas[module_idx].wrap_kind() == WrapKind::None
-            && (self.module_has_own_side_effects(normal_module)
-              || self.module_reads_changing_binding(normal_module))
-        } else {
-          module.side_effects().has_side_effects()
+    let module_table = &self.link_output.module_table;
+    let mut matters: IndexVec<ModuleIdx, bool> =
+      IndexVec::from_vec(vec![false; module_table.modules.len()]);
+    let mut callers_by_wrapped: FxHashMap<ModuleIdx, Vec<ModuleIdx>> = FxHashMap::default();
+    let mut called_wrappers = vec![];
+    for module in &module_table.modules {
+      let module_idx = module.idx();
+      matters[module_idx] = match module.as_normal() {
+        Some(_) if module_idx == self.link_output.runtime.id() => false,
+        Some(normal_module) => {
+          called_wrappers.clear();
+          let matters_alone = self.module_has_own_side_effects(normal_module)
+            || self.module_reads_changing_binding(normal_module, &mut called_wrappers);
+          if !matters_alone {
+            for &wrapped in &called_wrappers {
+              callers_by_wrapped.entry(wrapped).or_default().push(module_idx);
+            }
+          }
+          matters_alone
         }
-      })
-      .collect()
+        None => module.side_effects().has_side_effects(),
+      };
+    }
+    let mut stack: Vec<ModuleIdx> =
+      callers_by_wrapped.keys().copied().filter(|&wrapped| matters[wrapped]).collect();
+    while let Some(wrapped) = stack.pop() {
+      for &caller in callers_by_wrapped.get(&wrapped).into_iter().flatten() {
+        if !matters[caller] {
+          matters[caller] = true;
+          stack.push(caller);
+        }
+      }
+    }
+    for module in &module_table.modules {
+      if module.is_normal() && self.link_output.metas[module.idx()].wrap_kind() != WrapKind::None {
+        matters[module.idx()] = false;
+      }
+    }
+    matters
   }
 
   fn module_has_own_side_effects(&self, module: &NormalModule) -> bool {
@@ -452,11 +476,16 @@ impl GenerateStage<'_> {
       DeterminedSideEffects::NoTreeshake => true,
       DeterminedSideEffects::Analyzed(false) => false,
       // The analyzed verdict is propagated from dependencies, so read the module's own statements.
+      // A CommonJS module's `exports.foo = …` only writes the module's own exports object, which no
+      // other module reads but through the wrapper.
       DeterminedSideEffects::Analyzed(true) => {
         let meta = &self.link_output.metas[module.idx];
+        let writes_to_exports_count = meta.wrap_kind() != WrapKind::Cjs;
         self.link_output.stmt_infos[module.idx].iter_enumerated().any(|(stmt_idx, stmt_info)| {
           meta.stmt_info_included.has_bit(stmt_idx)
-            && stmt_info.eval_flags.has_side_effect_for_tree_shaking()
+            && (stmt_info.eval_flags.contains(StmtEvalFlags::UnknownSideEffect)
+              || (writes_to_exports_count
+                && stmt_info.eval_flags.has_side_effect_for_tree_shaking()))
             && !is_plain_esm_import(stmt_info, module)
         })
       }
@@ -466,7 +495,17 @@ impl GenerateStage<'_> {
   /// Whether an included statement other than a function declaration reads a binding of another
   /// module that is not a constant: a `let` or `var` that its module can reassign later, for
   /// example from a function another module calls.
-  fn module_reads_changing_binding(&self, module: &NormalModule) -> bool {
+  ///
+  /// A module's namespace object and a wrapper are symbols that rolldown generates, so they carry
+  /// no `IsNotReassigned` flag. A namespace object is built once by its module, which runs before
+  /// any module that imports it, so a read of it does not count. A wrapper only reassigns itself to
+  /// remember its first call, but that call runs the wrapped module, so a read of a wrapper is left
+  /// to the caller: its owner goes into `called_wrappers`.
+  fn module_reads_changing_binding(
+    &self,
+    module: &NormalModule,
+    called_wrappers: &mut Vec<ModuleIdx>,
+  ) -> bool {
     let meta = &self.link_output.metas[module.idx];
     let symbol_db = &self.link_output.symbol_db;
     self.link_output.stmt_infos[module.idx].iter_enumerated().any(|(stmt_idx, stmt_info)| {
@@ -474,27 +513,24 @@ impl GenerateStage<'_> {
         && !declares_only_functions(stmt_info, symbol_db)
         && stmt_info.referenced_symbols.iter().any(|reference| {
           let canonical = symbol_db.canonical_ref_for(*reference.symbol_ref());
-          canonical.owner != module.idx
-            && self.link_output.module_table[canonical.owner].is_normal()
-            && !canonical.is_declared_by_const(symbol_db)
-            && !canonical.is_declared_by_function(symbol_db)
-            && !canonical.is_not_reassigned(symbol_db)
-            && !self.is_generated_stable_binding(canonical)
+          if canonical.owner == module.idx
+            || !self.link_output.module_table[canonical.owner].is_normal()
+            || canonical.is_declared_by_const(symbol_db)
+            || canonical.is_declared_by_function(symbol_db)
+            || canonical.is_not_reassigned(symbol_db)
+            || self.link_output.module_table[canonical.owner]
+              .as_normal()
+              .is_some_and(|owner| owner.namespace_object_ref == canonical)
+          {
+            return false;
+          }
+          if self.link_output.metas[canonical.owner].wrapper_ref == Some(canonical) {
+            called_wrappers.push(canonical.owner);
+            return false;
+          }
+          true
         })
     })
-  }
-
-  /// Whether the binding is one that rolldown generates and whose value a read cannot see change:
-  /// a module's namespace object, which its module builds once, or the wrapper of a wrapped module,
-  /// which only reassigns itself to remember its first call. The symbols of both carry no
-  /// `IsNotReassigned` flag, so without this every importer of a wrapped CommonJS module or of a
-  /// namespace object would count as order-sensitive. The call of a wrapper runs the wrapped
-  /// module, which `order_sensitive_modules` already leaves out for that reason.
-  fn is_generated_stable_binding(&self, symbol: SymbolRef) -> bool {
-    self.link_output.module_table[symbol.owner]
-      .as_normal()
-      .is_some_and(|owner| owner.namespace_object_ref == symbol)
-      || self.link_output.metas[symbol.owner].wrapper_ref == Some(symbol)
   }
 }
 

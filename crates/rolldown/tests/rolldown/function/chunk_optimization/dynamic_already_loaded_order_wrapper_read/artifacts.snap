@@ -1,6 +1,5 @@
 ---
 source: crates/rolldown_testing/src/integration_test.rs
-assertion_line: 777
 ---
 # Assets
 
@@ -9,8 +8,8 @@ assertion_line: 777
 ```js
 // HIDDEN [\0rolldown/runtime.js]
 // lib.cjs
-var require_lib = /* @__PURE__ */ __commonJSMin(((exports, module) => {
-	module.exports = { a: "a" };
+var require_lib = /* @__PURE__ */ __commonJSMin(((exports) => {
+	exports.a = "a";
 }));
 // late.js
 (globalThis.order ??= []).push("late");

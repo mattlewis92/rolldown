@@ -1,5 +1,5 @@
 {
-  "_comment": "`reader.js` and `other-reader.js` call the wrapper of `lib.cjs` as they evaluate. The wrapper only reassigns itself to remember its first call, and the call runs `lib.cjs`, whose position the wrapper already decides, so the calls make neither module order-sensitive. `lib.cjs` then merges into the chunk of `late.js` and `reader.js` folds into `main.js`, although `main.js` runs that chunk first.",
+  "_comment": "`reader.js` and `other-reader.js` call the wrapper of `lib.cjs` as they evaluate, which runs `lib.cjs` there. `lib.cjs` only writes its own exports, so the calls make neither module order-sensitive. `lib.cjs` then merges into the chunk of `late.js` and `reader.js` folds into `main.js`, although `main.js` runs that chunk first. `dynamic_already_loaded_order_cjs_reexport` calls the wrapper of a module with a side effect.",
   "config": {
     "input": [
       { "name": "main", "import": "./main.js" },
