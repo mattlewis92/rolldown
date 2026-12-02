@@ -1064,6 +1064,13 @@ impl<'a> ReducedChunkGraph<'a> {
       owner(module_idx)
         .is_some_and(|(atom_idx, node)| node == view.node && !view.moved.contains(&atom_idx))
     };
+    // The chunk of the entry runs its body after every chunk that it imports, with or without the
+    // move, so its modules run after the moved atoms either way.
+    let entry_node = self.facade_node_by_entry_bit[view.entry_bit];
+    let in_entry_chunk = |module_idx: ModuleIdx| {
+      entry_node
+        .is_some_and(|entry_node| owner(module_idx).is_some_and(|(_, node)| node == entry_node))
+    };
     let order_sensitive = &view.entry.order_sensitive;
     let mut run = summaries.owned_run(view.node, view.entry_bit);
     let mut index = order_sensitive.partition_point(|&(position, _)| position <= from);
@@ -1078,7 +1085,7 @@ impl<'a> ReducedChunkGraph<'a> {
       }
       if stays_in_node(module_idx) {
         run.extend(index);
-      } else if !runs_before_node(module_idx) {
+      } else if !runs_before_node(module_idx) && !in_entry_chunk(module_idx) {
         crosses = true;
         break;
       }
